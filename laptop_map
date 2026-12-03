@@ -501,7 +501,7 @@ class LaptopPilot:
         map_labels= list(range(0,self.n_landmarks))
         graph_opt = copy.deepcopy(self.graph)
         if len(graph_opt.pose) > 0:
-            graph_opt.motion(self.slam_node_pose.copy(), Matrix(3, 3), final=True)
+            graph_opt.motion(self.slam_node_pose.copy(), self.cov, final=True)
         graph_opt.construct_graph()
 
 
@@ -619,9 +619,11 @@ class LaptopPilot:
             self.landmark_flag =True
 
         # 5. 加观测边
-        print("Landmark Dist: ", type(float(self.sigma_corner*d)))
-        print("Type Dist: ", type(d))
-        print("Sigma type: ", type(self.sigma_corner))
+        print("Landmark Dist: ", (float(self.sigma_corner*d)))
+        print("Type Dist: ", (d))
+        print("Sigma type: ", (self.sigma_corner))
+        if d==0:
+            d=0.1
         sigma_z = (float(self.sigma_corner*d)** 2) * Identity(2)
         self.graph.observation(m, sigma_z, lm_id, z)
 
@@ -661,7 +663,7 @@ class LaptopPilot:
     def run_optimisation(self):
         # 1. 在副本上把最新节点补进去，交给后端
         g = copy.deepcopy(self.graph)
-        g.motion(self.slam_node_pose.copy(), Matrix(3, 3), final=True)
+        g.motion(self.slam_node_pose.copy(), self.cov, final=True)
         g = optimise(g)
 
         # 2. 把优化结果抄回真正的图
