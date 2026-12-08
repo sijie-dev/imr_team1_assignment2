@@ -49,6 +49,19 @@ import copy
 from backend import optimise
 from plot_uos_imr import plot_graph
 import random
+import matplotlib.pyplot as plt
+import threading 
+
+import time
+from contextlib import contextmanager
+
+@contextmanager
+def timed(name, thresh=0.15):
+    t = time.perf_counter()
+    yield
+    d = time.perf_counter() - t
+    if d > thresh:
+        print("SLOW %-14s %.2f s" % (name, d))
 
 
 # Easy names for indexing
@@ -242,16 +255,16 @@ class LaptopPilot:
         #----------------------------------------------------------------
         # IMR_P3_T1_TRAJECTORY_PARAMETERS: Define the velocity,
         # acceleration, waypoint acceptance radius and turning radius here.
-        self.v_traj = 0.07
-        self.a_traj = 0.07
-        self.wp_accept_radius = 0.25
-        self.turning_radius = 0.3
+        self.v_traj = 0.1
+        self.a_traj = 0.1
+        self.wp_accept_radius = 0.15
+        self.turning_radius = 0.25
         # IMR_P3_T2_CONTROL_PARAMETERS: Define the controller response
         # parameters, motion limits and control-initialisation flag here.
 
         # tau & L
-        self.tau_s = 1.7
-        self.L = 1
+        self.tau_s = 1.5
+        self.L = 0.5 if self.simulation else 1
 
         # self.tau_s = 1
         # self.L = 1
@@ -265,9 +278,9 @@ class LaptopPilot:
         # self.tau_s = 1.5
         # self.L = 1.5
 
-        self.v_max = 0.1
+        self.v_max = 0.12
         self.v_min = 0.02
-        self.w_max = np.deg2rad(30)
+        self.w_max = np.deg2rad(15)
 
         self.initialise_control = True
 
@@ -390,9 +403,9 @@ class LaptopPilot:
         self.lidar_rb = None
         self.new_lidar_scan = False
 
-        gpc_file = Path(__file__).resolve().parent / "gpc_json_corner_model.joblib"
+        gpc_file = Path(__file__).resolve().parent / "gpc_json_corner_model2.joblib"
         self.gpc = joblib.load(gpc_file)
-        self.gpc_window = 5          
+        self.gpc_window = 7          
         self.gpc_prob_thresh = 0.7  
         print("Loaded GPC from", gpc_file)
 
@@ -405,16 +418,24 @@ class LaptopPilot:
         self.rel_state = None                # 小 EKF 状态 5×1，相对最新节点
         self.rel_cov = None                  # 小 EKF 协方差 5×5
 
-        self.corner_gate = 1        # 数据关联门限 [m]
+        self.corner_gate = 1      # 数据关联门限 [m]
         self.sigma_corner = 0.05      # 墙角测量的标准差 [m]（机器人坐标系）
         self.n_landmarks = 0          # 已有多少个墙角
         self.loop_pending = False     # 有没有"又看到旧墙角"，第 5 步用来决定要不要优化
-        self.opt_interval = 3.0       # 两次优化至少隔几秒
+        self.opt_interval = 5.0       # 两次优化至少隔几秒
         self.t_last_opt = -np.inf  
-        self.slam_turn_scale = 0.85
+        self.slam_turn_scale = 0.55 if self.simulation else 0.82
         self.c=0
         self.landmark_flag=False
         self.datalog = DataLogger(log_dir="logs")
+        self._gpc_thread = None
+        self._gpc_out = None
+        self.use_aruco = True
+        self.manual_start = (0.0, 0.0, 0.0)   # N [m], E [m], yaw [rad]; 0 = North, clockwise positive
+        self.manual_pose = (0, 0, 0)
+        
+        self.use_aruco_update = self.simulation
+        self.trial = True
 
         # Create message of initial estimated pose for Noise Matrix Logging
         msg_init_est_pose = self.pose_parse([datetime.utcnow().timestamp(),
@@ -525,8 +546,9 @@ class LaptopPilot:
         # slam_dir.mkdir(exist_ok=True)
         # run_name = Path(str(self.datalog.filename)).name.replace("_log.json", "")
         # graph_file = str(slam_dir / (run_name + "_graph.json"))
-
+        self.log_map()
         plot_graph(graph_opt, H_em, map_ground_truth, map_labels)
+        
         
         if self.simulation: self.groundtruth_sub.stop()
 
@@ -577,8 +599,8 @@ class LaptopPilot:
         z_lm = Vector(2)
 
         for i in range(len(msg.ranges)):
-            z_lm[0] = msg.ranges[i] + random.gauss(0,msg.ranges[i]*0.01)
-            z_lm[1] = msg.angles[i] + random.gauss(0,np.deg2rad(0.5))
+            z_lm[0] = (msg.ranges[i] + random.gauss(0,msg.ranges[i]*0.05)) if self.simulation else msg.ranges[i]
+            z_lm[1] = (msg.angles[i] + random.gauss(0,np.deg2rad(0.5))) if self.simulation else msg.angles[i]
 
             t_em = self.lidar.rangeangle_to_loc(p_eb, z_lm)
 
@@ -608,51 +630,87 @@ class LaptopPilot:
     # IMR_P7_T3_GPR_WEIGHT: Add the GPR particle-weight update method
     # here using the current range-bearing scan.
     #----------------------------------------------------------------
-    def detect_corner(self):
-        idx, prob, t_li = gpc_scan(self.lidar_rb, self.gpc_window, self.gpc,
-                                prob_thresh=self.gpc_prob_thresh, show_flag=False)
-        if idx is None or not np.all(np.isfinite(t_li)):
-            return None
-        # 1. 传感器坐标 → 机器人坐标，这就是测量值 z
-        z = t2v(self.lidar.H_bl.H @ v2t(t_li))
-
-        # 2. 让最新节点正好在"现在"的位置
+    def start_corner_detection(self):
+        if self._gpc_thread is not None and self._gpc_thread.is_alive():
+            return                                   # busy: drop this scan
+        # old step 2: put a node at "now", so the observation attaches to it
         d = np.hypot(self.rel_state[N, 0], self.rel_state[E, 0])
         if d > 0.01 or abs(self.rel_state[G, 0]) > np.deg2rad(1):
             self.add_keyframe()
+        scan = self.lidar_rb.copy()
+        pose_id = self.graph.pose_id
+        node_pose = self.slam_node_pose.copy()      # pose of that node at scan time
+        self._gpc_thread = threading.Thread(
+            target=self._gpc_worker, args=(scan, pose_id, node_pose, d), daemon=True)
+        self._gpc_thread.start()
 
-        # 3. 用 SLAM 位姿把墙角换算到环境坐标系（初始猜测 m）
-        dp = Vector(3)
-        dp[0, 0] = z[0, 0]
-        dp[1, 0] = z[1, 0]
-        m = compose(self.slam_node_pose, dp)[0:2]
+    def _gpc_worker(self, scan, pose_id, node_pose, d):
+        print("thread working now")
+        t0 = time.perf_counter()
+        idx, prob, t_li = gpc_scan(scan, self.gpc_window, self.gpc,
+                                prob_thresh=self.gpc_prob_thresh, show_flag=False)
+        print("gpc_scan took %.2f s" % (time.perf_counter() - t0))
+        self._gpc_out = (idx, prob, t_li, pose_id, node_pose, d)
 
-        # 4. 数据关联
+    def apply_corner_result(self):
+        out, self._gpc_out = self._gpc_out, None
+        if out is None:
+            return
+        idx, prob, t_li, pose_id, node_pose, d = out
+        if idx is None or not np.all(np.isfinite(t_li)):
+            return
+        self._process_corner(t_li, prob, d, node_pose, pose_id)
+    
+    def _process_corner(self, t_li, prob, d, node_pose, pose_id):
+        z = t2v(self.lidar.H_bl.H @ v2t(t_li))
+        dp = Vector(3); dp[0, 0] = z[0, 0]; dp[1, 0] = z[1, 0]
+        m = compose(node_pose, dp)[0:2]
+
         lm_id, dist = self.associate(m)
         if lm_id is None:
-            lm_id = self.n_landmarks
-            self.n_landmarks += 1
-            status = "new"
-            self.landmark_flag =True
+            lm_id = self.n_landmarks; self.n_landmarks += 1; status = "new"
         else:
-            self.loop_pending = True
-            status = "seen before, %.2f m away" % dist
-            self.landmark_flag =True
+            self.loop_pending = True; status = "seen before, %.2f m away" % dist
+        self.landmark_flag = True
 
-        # 5. 加观测边
-        print("Landmark Dist: ", (float(self.sigma_corner*d)))
-        print("Type Dist: ", (d))
-        print("Sigma type: ", (self.sigma_corner))
-        if d==0:
-            d=0.1
-        sigma_z = (float(self.sigma_corner*d)** 2) * Identity(2)
+        r = float(np.hypot(t_li[0, 0], t_li[1, 0]))
+        sigma_z = (max(self.sigma_corner * r, 0.02) ** 2) * Identity(2)
+
+        saved = self.graph.pose_id
+        self.graph.pose_id = pose_id          # attach the edge to the scan-time node
         self.graph.observation(m, sigma_z, lm_id, z)
+        m_obs = Vector3Stamped()
+        m_obs.vector.x = float(lm_id)
+        m_obs.vector.y = float(m[0, 0])      # N
+        m_obs.vector.z = float(m[1, 0])      # E
+        self.datalog.log(m_obs, topic_name="/corner_obs")
+        self.graph.pose_id = saved
 
         self.corners.append([m[0, 0], m[1, 0]])
-        print("Corner id %d (%s) p=%.2f at N=%.2f E=%.2f"
-              % (lm_id, status, prob, m[0, 0], m[1, 0]))
-        return lm_id
+        
+        print("Corner id %d (%s) p=%.2f at N=%.2f E=%.2f" % (lm_id, status, prob, m[0, 0], m[1, 0]))
 
+    def log_map(self):
+        self.map_batch = getattr(self, "map_batch", -1) + 1
+        mk = Vector3Stamped()                         # marks the start of one dump
+        mk.vector.x = float(self.map_batch)
+        mk.vector.y = float(len(self.graph.pose))
+        mk.vector.z = float(self.n_landmarks)
+        self.datalog.log(mk, topic_name="/slam_map_marker")
+
+        for p in self.graph.pose + [self.slam_node_pose]:       # node poses incl. the latest
+            v = Vector3Stamped()
+            v.vector.x, v.vector.y, v.vector.z = float(p[0, 0]), float(p[1, 0]), float(p[2, 0])
+            self.datalog.log(v, topic_name="/slam_pose")
+
+        lm = {}
+        for lid, pos in zip(self.graph.landmark_id_array, self.graph.landmark):
+            lm[lid] = pos                                       # latest position per landmark id
+        for lid, pos in lm.items():
+            v = Vector3Stamped()
+            v.vector.x, v.vector.y, v.vector.z = float(lid), float(pos[0, 0]), float(pos[1, 0])
+            self.datalog.log(v, topic_name="/slam_landmark")
+        
     def add_keyframe(self):
         z = self.rel_state[0:3].copy()
         z[2, 0] = wrap_angle(z[2, 0])
@@ -685,7 +743,7 @@ class LaptopPilot:
         # 1. 在副本上把最新节点补进去，交给后端
         g = copy.deepcopy(self.graph)
         g.motion(self.slam_node_pose.copy(), self.cov, final=True)
-        g = optimise(g)
+        g = optimise(self, g)
 
         # 2. 把优化结果抄回真正的图
         n = len(self.graph.pose)
@@ -701,6 +759,7 @@ class LaptopPilot:
 
         self.loop_pending = False
         self.t_last_opt = self.t
+        self.log_map()
         print("Optimised: %d poses, %d landmarks" % (n + 1, self.n_landmarks))
 
     def groundtruth_callback(self, msg):
@@ -811,17 +870,53 @@ class LaptopPilot:
         finally:
             self.stopcommand()
 
+    def initialize_from_pose(self, N, E, yaw):
+        self.est_pose_northings_m = N
+        self.est_pose_eastings_m = E
+        self.est_pose_yaw_rad = yaw
+        # 初始化 mu 和 sigma
+        self.state = np.array([[N],
+                                [E],
+                                [yaw],
+                                [0], [0]])
+        self.covariance = self.init_covariance.copy()
+        self.cov = self.covariance
 
+        self.t_prev = datetime.utcnow().timestamp()
+        self.t = 0
+
+        if self.use_aruco_update:
+            print("use aruco to update")
+            self.graph.anchor(self.init_covariance[0:3, 0:3])
+            self.slam_node_pose = self.state[0:3].copy()
+        else:    
+            print("didn't use aruco update")
+            self.graph.anchor(Identity(3))
+            self.slam_node_pose = self.state[0:3].copy()
+        
+        self.p0_ref = self.slam_node_pose.copy()
+        self.rel_state = Vector(5)
+        self.rel_cov = Matrix(5, 5)
+        
+        self.generate_trajectory()
+
+        time.sleep(0.1)
+
+        self.initialise_pose = False
     def infinite_loop(self):
         """Main control loop
-
+        
         Your code should go here.
         """
         ###############################################################
         # > Sense < #
         ###############################################################
         # get the latest position measurements
-        aruco_pose = self.aruco_driver.read()    
+        #aruco_pose = self.aruco_driver.read() if self.use_aruco else None
+        aruco_pose = self.aruco_driver.read() 
+        
+        if self.initialise_pose == True and not self.use_aruco_update:
+            self.initialize_from_pose(*self.manual_pose)
 
         if aruco_pose is not None:    
             # new camera measurement arrived
@@ -830,9 +925,9 @@ class LaptopPilot:
             # converts aruco date to zeroros PoseStamped format                         
             msg = self.pose_parse(aruco_pose, aruco = True)
             self.broadcast = msg.header.stamp 
-            noise_n = random.gauss(0 ,0.019861190712390085 )
-            noise_e = random.gauss(0 ,0.02335564849035043  )
-            noise_y = random.gauss(0 ,np.deg2rad(0.5461727054565232)  )
+            noise_n = random.gauss(0 ,0.019861190712390085 ) if self.simulation else 0
+            noise_e = random.gauss(0 ,0.02335564849035043  ) if self.simulation else 0
+            noise_y = random.gauss(0 ,np.deg2rad(0.5461727054565232)) if self.simulation else 0
             
             # reads sensed pose for local use 
             self.measured_pose_timestamp_s = msg.header.stamp
@@ -847,33 +942,8 @@ class LaptopPilot:
             #-------------- Guided-practicals -------------------------------
             # IMR_RF2_T1_INITIAL_POSE: On the first ArUco measurement, initialise
             # the estimated pose and motion-model timing here
-            if self.initialise_pose == True:
-                self.est_pose_northings_m = self.measured_pose_northings_m
-                self.est_pose_eastings_m = self.measured_pose_eastings_m
-                self.est_pose_yaw_rad = self.measured_pose_yaw_rad
-
-                # 初始化 mu 和 sigma
-                self.state = np.array([[self.measured_pose_northings_m],
-                                      [self.measured_pose_eastings_m],
-                                      [self.measured_pose_yaw_rad],
-                                      [0], [0]])
-                self.covariance = self.init_covariance.copy()
-                self.cov = self.covariance
-
-                self.t_prev = datetime.utcnow().timestamp()
-                self.t = 0
-
-                self.graph.anchor(self.init_covariance[0:3, 0:3])
-                self.slam_node_pose = self.state[0:3].copy()
-                self.p0_ref = self.slam_node_pose.copy()
-                self.rel_state = Vector(5)
-                self.rel_cov = Matrix(5, 5)
-                
-                self.generate_trajectory()
-
-                time.sleep(0.1)
-
-                self.initialise_pose = False
+            if self.initialise_pose == True and self.use_aruco_update:
+                self.initialize_from_pose(self.measured_pose_northings_m, self.measured_pose_eastings_m, self.measured_pose_yaw_rad)
             #----------------------------------------------------------------
             # IMR_P2_T3_INITIAL_POSE: On the first ArUco measurement, initialise
             # the estimated pose and motion-model timing here
@@ -890,9 +960,11 @@ class LaptopPilot:
         # IMR_P7_T2_RUN_GPC: Run corner detection once when a new LiDAR
         # scan is available.
         #---------------------------------------------------------------- 
-        if self.new_lidar_scan and not self.initialise_pose:
-            self.new_lidar_scan = False
-            self.detect_corner()       
+        if not self.initialise_pose:
+            self.apply_corner_result()
+            if self.new_lidar_scan:
+                self.new_lidar_scan = False
+                self.start_corner_detection()     
         # IMR_P7_T3_RUN_GPR: Run GPR particle weighting once when a new
         # LiDAR scan is available.
         # IMR_P7_T3_MOVE_PARTICLES: In the GPR method After the specified elapsed time,
@@ -969,21 +1041,8 @@ class LaptopPilot:
             self.cov = self.covariance
 
             # 判断是否需要加关键帧
-            if abs(u[0, 0]) > 1e-3 or abs(u[1, 0]) > 1e-3:
-                u_slam = u.copy()
-                u_slam[1, 0] *= self.slam_turn_scale
-                self.rel_state, self.rel_cov = extended_kalman_filter_predict(
-                    self.rel_state, self.rel_cov, u_slam, motion_model, self.Q, dt)
-            d = np.hypot(self.rel_state[N, 0], self.rel_state[E, 0])
-            
-            if d > 0.01 or abs(wrap_angle(self.rel_state[G, 0])) > np.deg2rad(1):
-                self.c+=1
-                if self.c==20:
-                    self.add_keyframe()
-                    self.c=0
-            if self.loop_pending and self.t - self.t_last_opt > self.opt_interval:
-                self.run_optimisation()
-                print("pose0 now", self.graph.pose[0].T, " start", self.p0_ref.T)
+
+                #print("pose0 now", self.graph.pose[0].T, " start", self.p0_ref.T)
         #----------------------------------------------------------------
             msg = self.pose_parse([datetime.utcnow().timestamp(),
                                self.est_pose_northings_m,
@@ -1068,6 +1127,21 @@ class LaptopPilot:
             # update gains for next iteration
             self.k_n = 2 * max(u[0], self.v_min) / (self.L ** 2)
             self.k_g = max(u[0], self.v_min) / self.L
+            
+            if abs(u[0, 0]) > 1e-3 or abs(u[1, 0]) > 1e-3:
+                u_slam = u.copy()
+                u_slam[1, 0] *= self.slam_turn_scale
+                self.rel_state, self.rel_cov = extended_kalman_filter_predict(
+                    self.rel_state, self.rel_cov, u_slam, motion_model, self.Q, dt)
+            d = np.hypot(self.rel_state[N, 0], self.rel_state[E, 0])
+            
+            if d > 0.01 or abs(wrap_angle(self.rel_state[G, 0])) > np.deg2rad(1):
+                self.c+=1
+                if self.c==20:
+                    self.add_keyframe()
+                    self.c=0
+            if self.loop_pending and self.t - self.t_last_opt > self.opt_interval:
+                self.run_optimisation()
         #----------------------------------------------------------------
 
         #-------------- Guided-practicals -------------------------------
