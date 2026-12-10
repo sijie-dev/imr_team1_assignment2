@@ -189,7 +189,7 @@ class LaptopPilot:
         #----------------------------------------------------------------
         aruco_params = {
             "port": 50001,  # Port to listen Arena1: 50001; Arena2: 50002 (CHANGE THIS to match the Arena you are testing in)
-            "marker_id": 25,  # Marker ID to listen to (CHANGE THIS to your marker ID)            
+            "marker_id": 21,  # Marker ID to listen to (CHANGE THIS to your marker ID)            
         }
         self.robot_ip = "192.168.90.1" # Don't change this        
 
@@ -231,7 +231,7 @@ class LaptopPilot:
         #----------------------------------------------------------------
         # path
         self.northings_path = [0, 1.5, 1.5, 0, 0, 1.5, 1.5, 0, 0]
-        self.eastings_path = [0, 0, 1, 1, 0,0, 1, 1, 0] 
+        self.eastings_path = [0, 0, 1.3, 1.3, 0,0, 1.3,1.3, 0] 
 
         self.relative_path = True
         #-------------- Guided-practicals -------------------------------
@@ -434,7 +434,7 @@ class LaptopPilot:
         self.manual_start = (0.0, 0.0, 0.0)   # N [m], E [m], yaw [rad]; 0 = North, clockwise positive
         self.manual_pose = (0, 0, 0)
         
-        self.use_aruco_update = self.simulation
+        self.use_aruco_update = True
         self.trial = True
 
         # Create message of initial estimated pose for Noise Matrix Logging
